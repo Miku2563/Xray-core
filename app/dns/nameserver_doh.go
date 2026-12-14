@@ -26,6 +26,10 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// maxDoHResponseSize is the upper bound of a DNS message carried over DoH.
+// A DNS message length is encoded in 16 bits when carried over TCP, so 65535 is the theoretical maximum.
+const maxDoHResponseSize = 65535
+
 // DoHNameServer implemented DNS over HTTPS (RFC8484) Wire Format,
 // which is compatible with traditional dns over udp(RFC1035),
 // thus most of the DOH implementation is copied from udpns.go
@@ -66,13 +70,22 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						dnsCtx = session.ContextWithMitmServerName(dnsCtx, url.Hostname())
 					}
 					link, err := dispatcher.Dispatch(dnsCtx, dest)
+					if err != nil {
+						// Dispatch failed, link is not usable and there is nothing to release.
+						// Prefer reporting ctx error if the context is already done.
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return nil, ctxErr
+						}
+						return nil, err
+					}
+					// Dispatch succeeded but the caller has already given up:
+					// the link must be released, otherwise the outbound connection leaks.
 					select {
 					case <-ctx.Done():
+						common.Interrupt(link.Reader)
+						common.Close(link.Writer)
 						return nil, ctx.Err()
 					default:
-					}
-					if err != nil {
-						return nil, err
 					}
 					cc := common.ChainedClosable{}
 					if cw, ok := link.Writer.(common.Closable); ok {
@@ -99,10 +112,13 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 					}
 				}
 				if !h2c {
-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
-					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+					uconn := utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+					if err := uconn.HandshakeContext(ctx); err != nil {
+						// Handshake failed: close the underlying connection to avoid leaking it.
+						conn.Close()
 						return nil, err
 					}
+					conn = uconn
 				}
 				return conn, nil
 			},
@@ -241,14 +257,29 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-
 	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body) // flush resp.Body so that the conn is reusable
+		// flush resp.Body so that the conn is reusable, but never read more than the limit
+		io.Copy(io.Discard, io.LimitReader(resp.Body, maxDoHResponseSize))
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	// Fast path: reject early if the server declares an oversized body.
+	if resp.ContentLength > maxDoHResponseSize {
+		return nil, fmt.Errorf("DOH response too large: %d bytes (max %d)", resp.ContentLength, maxDoHResponseSize)
+	}
+
+	// Read at most maxDoHResponseSize+1 bytes, so that an oversized body
+	// (including chunked / unknown-length ones) can be detected instead of silently truncated.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDoHResponseSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDoHResponseSize {
+		return nil, fmt.Errorf("DOH response too large: exceeds %d bytes", maxDoHResponseSize)
+	}
+	return data, nil
 }
 
 // QueryIP implements Server.
