@@ -115,8 +115,8 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	// Chrome defaults
 	keepAliveConfig := net.KeepAliveConfig{
 		Enable:   true,
-		Idle:     45 * time.Second,
-		Interval: 45 * time.Second,
+		Idle:     39 * time.Second,
+		Interval: 39 * time.Second,
 		Count:    -1,
 	}
 	keepAlive := time.Duration(0)
