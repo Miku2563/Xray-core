@@ -143,8 +143,8 @@ func (dl *DefaultListener) Listen(ctx context.Context, addr net.Addr, sockopt *S
 			}
 			lc.KeepAliveConfig = net.KeepAliveConfig{
 				Enable:   true,
-				Idle:     39 * time.Second,
-		        Interval: 39 * time.Second,
+				Idle:     40 * time.Second,
+		        Interval: 40 * time.Second,
 				Count:    -1,
 			}
 			if sockopt.TcpKeepAliveIdle > 0 {
