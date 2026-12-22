@@ -26,6 +26,9 @@ import (
 	"golang.org/x/net/http2"
 )
 
+// maxDoHResponseSize is the maximum DNS message size permitted by RFC 8484.
+const maxDoHResponseSize = 65535
+
 // DoHNameServer implemented DNS over HTTPS (RFC8484) Wire Format,
 // which is compatible with traditional dns over udp(RFC1035),
 // thus most of the DOH implementation is copied from udpns.go
@@ -247,11 +250,25 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body) // flush resp.Body so that the conn is reusable
+		// Drain the response body for connection reuse, but limit the amount read.
+		io.Copy(io.Discard, io.LimitReader(resp.Body, maxDoHResponseSize))
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	// Reject oversized responses early when Content-Length is known.
+	if resp.ContentLength > maxDoHResponseSize {
+		return nil, fmt.Errorf("DOH response too large: %d bytes (max %d)", resp.ContentLength, maxDoHResponseSize)
+	}
+
+	// Read one extra byte to detect oversized responses without silently truncating them.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDoHResponseSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxDoHResponseSize {
+		return nil, fmt.Errorf("DOH response too large: exceeds %d bytes", maxDoHResponseSize)
+	}
+	return data, nil
 }
 
 // QueryIP implements Server.
